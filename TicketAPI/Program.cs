@@ -1,14 +1,19 @@
 using System.Text;
 using System.Text.Json;
+using Microsoft.AspNetCore.SignalR;
 using Microsoft.EntityFrameworkCore;
 using RabbitMQ.Client;
 using TicketAPI;
+using TicketAPI.Hubs;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Kết nối SQL Server
 builder.Services.AddDbContext<AppDbContext>(options =>
     options.UseSqlServer(builder.Configuration.GetConnectionString("DefaultConnection")));
+
+// [BÀI 3] Đăng ký dịch vụ SignalR
+builder.Services.AddSignalR();
 
 var app = builder.Build();
 
@@ -83,6 +88,23 @@ app.MapGet("/api/bookings", async (AppDbContext db) =>
     return Results.Ok(bookings);
 });
 
+// [BÀI 3] Endpoint nội bộ để BookingWorker báo kết quả sang TicketAPI, sau đó API đẩy SignalR về Client
+app.MapPost("/api/internal/bookings/{id:int}/notify", async (
+    int id,
+    BookingStatusNotification notification,
+    IHubContext<BookingHub> hubContext) =>
+{
+    await hubContext.Clients
+        .Group($"booking:{id}")
+        .SendAsync("BookingStatusChanged", notification);
+
+    return Results.Ok(new { Notified = true });
+});
+
+// [BÀI 3] Ánh xạ tuyến SignalR Hub
+app.MapHub<BookingHub>("/hubs/bookings");
+
 app.Run();
 
 record BookingRequest(int EventId, string CustomerName, int Quantity);
+record BookingStatusNotification(int BookingId, int EventId, string Status, string Message, DateTime UpdatedAt);
