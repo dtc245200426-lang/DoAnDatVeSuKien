@@ -1,67 +1,121 @@
 ﻿using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.AspNetCore.SignalR.Client;
 
-var apiUrl = "http://localhost:5053";
-using var http = new HttpClient { BaseAddress = new Uri(apiUrl) };
+var baseUrl = "http://localhost:5053";
+using var http = new HttpClient { BaseAddress = new Uri(baseUrl) };
 
-// 1. Kết nối tới SignalR Hub trên TicketAPI
-await using var connection = new HubConnectionBuilder()
-    .WithUrl($"{apiUrl}/hubs/bookings")
+// =========================================================
+// BƯỚC 1: KẾT NỐI SIGNALR HUB (BÀI 3)
+// =========================================================
+var hubConnection = new HubConnectionBuilder()
+    .WithUrl($"{baseUrl}/hubs/bookings")
     .WithAutomaticReconnect()
     .Build();
 
-var completionSource = new TaskCompletionSource();
+var statusReceivedTcs = new TaskCompletionSource<bool>();
 
-// Lắng nghe sự kiện BookingStatusChanged từ Server đẩy về
-connection.On<BookingStatusNotification>("BookingStatusChanged", data =>
+hubConnection.On<BookingStatusNotification>("BookingStatusChanged", notification =>
 {
-    Console.WriteLine($"\n[SIGNALR THỜI GIAN THỰC] Đơn đặt vé #{data.BookingId}");
-    Console.WriteLine($"  -> Trạng thái mới: {data.Status}");
-    Console.WriteLine($"  -> Thông báo: {data.Message}");
-
-    if (data.Status is "Confirmed" or "Rejected")
-    {
-        completionSource.TrySetResult();
-    }
+    Console.WriteLine();
+    Console.WriteLine($"[SIGNALR THỜI GIAN THỰC] Đơn đặt vé #{notification.BookingId}");
+    Console.WriteLine($"  -> Trạng thái mới: {notification.Status}");
+    Console.WriteLine($"  -> Thông báo: {notification.Message}");
+    statusReceivedTcs.TrySetResult(true);
 });
 
-await connection.StartAsync();
-Console.WriteLine("1. Đã kết nối SignalR Hub thành công!\n");
+await hubConnection.StartAsync();
+Console.WriteLine("1. Đã kết nối SignalR Hub thành công!");
 
-// 2. Lấy danh sách sự kiện hiện có
-var events = await http.GetFromJsonAsync<List<EventDto>>("/api/events");
-Console.WriteLine("2. Danh sách sự kiện:");
-foreach (var e in events ?? [])
-{
-    Console.WriteLine($"   - ID: {e.Id} | {e.Name} | Vé còn lại: {e.AvailableTickets}");
+// =========================================================
+// BƯỚC 2: TRUY VẤN DANH SÁCH SỰ KIỆN QUA GRAPHQL (BÀI 4)
+// =========================================================
+Console.WriteLine("\n2. Kiểm thử truy vấn GraphQL (/graphql):");
+
+// Ca 1: Truy vấn rút gọn (chỉ lấy id, name, availableTickets - tránh over-fetching)
+var compactQuery = """
+query {
+  events {
+    id
+    name
+    availableTickets
+  }
 }
+""";
+await SendGraphqlQueryAsync(http, "Truy vấn rút gọn (chỉ lấy id, name, availableTickets)", compactQuery);
 
-if (events is null || events.Count == 0)
-{
-    Console.WriteLine("Chưa có dữ liệu sự kiện trong Database!");
-    return;
+// Ca 2: Truy vấn đầy đủ tất cả các trường
+var fullQuery = """
+query {
+  events {
+    id
+    name
+    eventDate
+    totalTickets
+    availableTickets
+  }
 }
+""";
+await SendGraphqlQueryAsync(http, "Truy vấn đầy đủ tất cả các trường", fullQuery);
 
-var firstEventId = events[0].Id;
+// Ca 3: Truy vấn lỗi (yêu cầu trường ticketPrice không có trong danh sách hỗ trợ)
+var invalidQuery = """
+query {
+  events {
+    id
+    ticketPrice
+  }
+}
+""";
+await SendGraphqlQueryAsync(http, "Truy vấn lỗi (trường không hỗ trợ ticketPrice)", invalidQuery);
 
-// 3. Gửi yêu cầu đặt 1 vé qua REST API
-Console.WriteLine($"\n3. Đang gửi yêu cầu đặt 1 vé cho sự kiện ID = {firstEventId}...");
-var request = new { EventId = firstEventId, CustomerName = "Nguyen Van A", Quantity = 1 };
-var response = await http.PostAsJsonAsync("/api/bookings", request);
-response.EnsureSuccessStatusCode();
+// =========================================================
+// BƯỚC 3: GỬI YÊU CẦU ĐẶT VÉ QUA REST API & CHỜ KẾT QUẢ (BÀI 2 & 3)
+// =========================================================
+Console.WriteLine("\n3. Đang gửi yêu cầu đặt 1 vé cho sự kiện ID = 1...");
+var bookingRequest = new BookingRequest(EventId: 1, CustomerName: "Nguyen Van A", Quantity: 1);
+var postResponse = await http.PostAsJsonAsync("/api/bookings", bookingRequest);
+postResponse.EnsureSuccessStatusCode();
 
-var createdBooking = await response.Content.ReadFromJsonAsync<BookingDto>();
-Console.WriteLine($"   -> Đã tạo đơn #{createdBooking?.Id} | Trạng thái ban đầu: {createdBooking?.Status}");
-
-// 4. Đăng ký theo dõi đơn đặt vé này qua SignalR
+var createdBooking = await postResponse.Content.ReadFromJsonAsync<BookingDto>();
 if (createdBooking is not null)
 {
-    await connection.InvokeAsync("WatchBooking", createdBooking.Id);
-    Console.WriteLine("4. Đang chờ BookingWorker xử lý qua RabbitMQ và đẩy kết quả qua SignalR...");
+    Console.WriteLine($"  -> Đã tạo đơn #{createdBooking.Id} | Trạng thái ban đầu: {createdBooking.Status}");
 
-    await Task.WhenAny(completionSource.Task, Task.Delay(TimeSpan.FromSeconds(15)));
+    // Đăng ký vào nhóm theo dõi riêng cho đơn đặt vé này trên SignalR
+    await hubConnection.InvokeAsync("WatchBooking", createdBooking.Id);
+
+    Console.WriteLine("4. Đang chờ BookingWorker xử lý qua RabbitMQ và đẩy kết quả qua SignalR...");
+    await Task.WhenAny(statusReceivedTcs.Task, Task.Delay(TimeSpan.FromSeconds(10)));
 }
 
-record EventDto(int Id, string Name, int AvailableTickets);
+await hubConnection.StopAsync();
+
+// =========================================================
+// CÁC HÀM HỖ TRỢ VÀ RECORD DTO
+// =========================================================
+static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
+{
+    Console.WriteLine();
+    Console.WriteLine($"  [{title}]");
+    var response = await http.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
+    var body = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
+
+    if (!response.IsSuccessStatusCode)
+    {
+        Console.WriteLine($"  Loi {(int)response.StatusCode}: {string.Join(", ", body?.Errors ?? [])}");
+        return;
+    }
+
+    var formattedJson = JsonSerializer.Serialize(
+        body?.Data,
+        new JsonSerializerOptions { WriteIndented = true });
+    Console.WriteLine(formattedJson);
+}
+
+record GraphqlRequest(string Query);
+record GraphqlResponse(JsonElement? Data, string[]? Errors);
+
+record BookingRequest(int EventId, string CustomerName, int Quantity);
 record BookingDto(int Id, int EventId, string CustomerName, int Quantity, string Status);
 record BookingStatusNotification(int BookingId, int EventId, string Status, string Message, DateTime UpdatedAt);
