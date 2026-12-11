@@ -5,9 +5,7 @@ using Microsoft.AspNetCore.SignalR.Client;
 var baseUrl = "http://localhost:5053";
 using var http = new HttpClient { BaseAddress = new Uri(baseUrl) };
 
-// =========================================================
-// BƯỚC 1: KẾT NỐI SIGNALR HUB (BÀI 3)
-// =========================================================
+// BƯỚC 1: KẾT NỐI SIGNALR HUB
 var hubConnection = new HubConnectionBuilder()
     .WithUrl($"{baseUrl}/hubs/bookings")
     .WithAutomaticReconnect()
@@ -27,12 +25,8 @@ hubConnection.On<BookingStatusNotification>("BookingStatusChanged", notification
 await hubConnection.StartAsync();
 Console.WriteLine("1. Đã kết nối SignalR Hub thành công!");
 
-// =========================================================
-// BƯỚC 2: TRUY VẤN DANH SÁCH SỰ KIỆN QUA GRAPHQL (BÀI 4)
-// =========================================================
+// BƯỚC 2: TRUY VẤN GRAPHQL
 Console.WriteLine("\n2. Kiểm thử truy vấn GraphQL (/graphql):");
-
-// Ca 1: Truy vấn rút gọn (chỉ lấy id, name, availableTickets - tránh over-fetching)
 var compactQuery = """
 query {
   events {
@@ -42,61 +36,37 @@ query {
   }
 }
 """;
-await SendGraphqlQueryAsync(http, "Truy vấn rút gọn (chỉ lấy id, name, availableTickets)", compactQuery);
+await SendGraphqlQueryAsync(http, "Truy vấn rút gọn (id, name, availableTickets)", compactQuery);
 
-// Ca 2: Truy vấn đầy đủ tất cả các trường
-var fullQuery = """
-query {
-  events {
-    id
-    name
-    eventDate
-    totalTickets
-    availableTickets
-  }
-}
-""";
-await SendGraphqlQueryAsync(http, "Truy vấn đầy đủ tất cả các trường", fullQuery);
+// BƯỚC 3: KIỂM THỬ LỖI NGHIỆP VỤ TỪ gRPC VALIDATOR (BÀI 5)
+Console.WriteLine("\n3. Kiểm thử đặt 15 vé (vượt quá giới hạn 10 vé để quan sát lỗi gRPC InvalidArgument):");
+var invalidBooking = new BookingRequest(EventId: 1, CustomerName: "Nguyen Van A", Quantity: 15);
+var invalidResponse = await http.PostAsJsonAsync("/api/bookings", invalidBooking);
+var invalidBody = await invalidResponse.Content.ReadAsStringAsync();
+Console.WriteLine($"  -> HTTP {(int)invalidResponse.StatusCode}: {invalidBody}");
 
-// Ca 3: Truy vấn lỗi (yêu cầu trường ticketPrice không có trong danh sách hỗ trợ)
-var invalidQuery = """
-query {
-  events {
-    id
-    ticketPrice
-  }
-}
-""";
-await SendGraphqlQueryAsync(http, "Truy vấn lỗi (trường không hỗ trợ ticketPrice)", invalidQuery);
-
-// =========================================================
-// BƯỚC 3: GỬI YÊU CẦU ĐẶT VÉ QUA REST API & CHỜ KẾT QUẢ (BÀI 2 & 3)
-// =========================================================
-Console.WriteLine("\n3. Đang gửi yêu cầu đặt 1 vé cho sự kiện ID = 1...");
-var bookingRequest = new BookingRequest(EventId: 1, CustomerName: "Nguyen Van A", Quantity: 1);
+// BƯỚC 4: ĐẶT VÉ HỢP LỆ -> gRPC -> RABBITMQ -> SIGNALR
+Console.WriteLine("\n4. Đang gửi yêu cầu đặt 2 vé hợp lệ cho sự kiện ID = 1...");
+var bookingRequest = new BookingRequest(EventId: 1, CustomerName: "Nguyen Van A", Quantity: 2);
 var postResponse = await http.PostAsJsonAsync("/api/bookings", bookingRequest);
 postResponse.EnsureSuccessStatusCode();
 
-var createdBooking = await postResponse.Content.ReadFromJsonAsync<BookingDto>();
+var createdBooking = await postResponse.Content.ReadFromJsonAsync<BookingCreatedResponse>();
 if (createdBooking is not null)
 {
-    Console.WriteLine($"  -> Đã tạo đơn #{createdBooking.Id} | Trạng thái ban đầu: {createdBooking.Status}");
+    Console.WriteLine($"  -> Đã tạo đơn #{createdBooking.Id} | Trạng thái: {createdBooking.Status}");
+    Console.WriteLine($"  -> [gRPC Validator] {createdBooking.ValidationNote}");
 
-    // Đăng ký vào nhóm theo dõi riêng cho đơn đặt vé này trên SignalR
     await hubConnection.InvokeAsync("WatchBooking", createdBooking.Id);
 
-    Console.WriteLine("4. Đang chờ BookingWorker xử lý qua RabbitMQ và đẩy kết quả qua SignalR...");
+    Console.WriteLine("5. Đang chờ BookingWorker xử lý qua RabbitMQ và đẩy kết quả qua SignalR...");
     await Task.WhenAny(statusReceivedTcs.Task, Task.Delay(TimeSpan.FromSeconds(10)));
 }
 
 await hubConnection.StopAsync();
 
-// =========================================================
-// CÁC HÀM HỖ TRỢ VÀ RECORD DTO
-// =========================================================
 static async Task SendGraphqlQueryAsync(HttpClient http, string title, string query)
 {
-    Console.WriteLine();
     Console.WriteLine($"  [{title}]");
     var response = await http.PostAsJsonAsync("/graphql", new GraphqlRequest(query));
     var body = await response.Content.ReadFromJsonAsync<GraphqlResponse>();
@@ -115,7 +85,13 @@ static async Task SendGraphqlQueryAsync(HttpClient http, string title, string qu
 
 record GraphqlRequest(string Query);
 record GraphqlResponse(JsonElement? Data, string[]? Errors);
-
 record BookingRequest(int EventId, string CustomerName, int Quantity);
-record BookingDto(int Id, int EventId, string CustomerName, int Quantity, string Status);
+record BookingCreatedResponse(
+    int Id,
+    int EventId,
+    string CustomerName,
+    int Quantity,
+    string Status,
+    double TotalAmount,
+    string ValidationNote);
 record BookingStatusNotification(int BookingId, int EventId, string Status, string Message, DateTime UpdatedAt);

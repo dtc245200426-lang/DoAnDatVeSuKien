@@ -1,0 +1,22 @@
+syntax = "proto3";
+
+option csharp_namespace = "EventBooking.Grpc";
+
+package eventbooking.validation;
+
+service TicketValidator {
+  rpc ValidateBooking (ValidateBookingRequest) returns (ValidateBookingReply);
+}
+
+message ValidateBookingRequest {
+  int32 event_id = 1;
+  string customer_name = 2;
+  int32 quantity = 3;
+  int32 available_tickets = 4;
+}
+
+message ValidateBookingReply {
+  bool is_valid = 1;
+  double total_amount = 2;
+  string validation_note = 3;
+}

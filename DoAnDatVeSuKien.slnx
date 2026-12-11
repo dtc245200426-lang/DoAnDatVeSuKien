@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="BookingWorker/BookingWorker.csproj" />
+  <Project Path="TicketClient/TicketClient.csproj" />
+  <Project Path="TicketValidation.GrpcService/TicketValidation.GrpcService.csproj" />
+</Solution>
