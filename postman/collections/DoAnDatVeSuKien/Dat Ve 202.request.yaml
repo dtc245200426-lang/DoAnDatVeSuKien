@@ -1,0 +1,8 @@
+$kind: http-request
+description: ""
+url: http://localhost:5053/api/bookings
+method: POST
+body:
+  type: json
+  content: '{ "eventId": 1, "customerName": "Nguyen Van Postman", "quantity": 1 }'
+order: 1000
