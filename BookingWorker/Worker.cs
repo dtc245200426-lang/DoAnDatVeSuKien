@@ -7,11 +7,36 @@ using RabbitMQ.Client.Events;
 
 namespace BookingWorker;
 
-public class Worker(IServiceScopeFactory scopeFactory, ILogger<Worker> logger) : BackgroundService
+public class Worker : BackgroundService
 {
+    private readonly ILogger<Worker> _logger;
+    private readonly IServiceScopeFactory _scopeFactory;
+    private readonly IConfiguration _configuration;
+    private readonly HttpClient _httpClient = new();
+
+    public Worker(
+        ILogger<Worker> logger,
+        IServiceScopeFactory scopeFactory,
+        IConfiguration configuration)
+    {
+        _logger = logger;
+        _scopeFactory = scopeFactory;
+        _configuration = configuration;
+    }
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        var factory = new ConnectionFactory { HostName = "localhost" };
+        var rabbitHost = Environment.GetEnvironmentVariable("RabbitMq__HostName")
+            ?? _configuration["RabbitMq:HostName"]
+            ?? "localhost";
+
+        var factory = new ConnectionFactory
+        {
+            HostName = rabbitHost,
+            AutomaticRecoveryEnabled = true,
+            NetworkRecoveryInterval = TimeSpan.FromSeconds(10)
+        };
+
         await using var connection = await factory.CreateConnectionAsync(stoppingToken);
         await using var channel = await connection.CreateChannelAsync(cancellationToken: stoppingToken);
 
@@ -23,22 +48,85 @@ public class Worker(IServiceScopeFactory scopeFactory, ILogger<Worker> logger) :
             arguments: null,
             cancellationToken: stoppingToken);
 
-        // Xử lý tuần tự từng tin nhắn để tránh xung đột trừ vé đồng thời
+        // Chương 6: Giới hạn mỗi worker chỉ giữ tối đa 1 tin nhắn chưa ACK (Competing Consumers)
         await channel.BasicQosAsync(prefetchSize: 0, prefetchCount: 1, global: false, cancellationToken: stoppingToken);
 
         var consumer = new AsyncEventingBasicConsumer(channel);
-        consumer.ReceivedAsync += async (model, ea) =>
+        consumer.ReceivedAsync += async (_, eventArgs) =>
         {
-            var body = ea.Body.ToArray();
-            var json = Encoding.UTF8.GetString(body);
-            var payload = JsonSerializer.Deserialize<BookingMessage>(json);
-
-            if (payload is not null)
+            BookingMessage? payload;
+            try
             {
-                await ProcessBookingAsync(payload.BookingId, stoppingToken);
+                var json = Encoding.UTF8.GetString(eventArgs.Body.Span);
+                payload = JsonSerializer.Deserialize<BookingMessage>(json);
+            }
+            catch (JsonException)
+            {
+                payload = null;
             }
 
-            await channel.BasicAckAsync(deliveryTag: ea.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
+            if (payload is null)
+            {
+                _logger.LogWarning("[PID {Pid}] Thong diep JSON hong -> NACK (requeue: false).", Environment.ProcessId);
+                await channel.BasicNackAsync(eventArgs.DeliveryTag, multiple: false, requeue: false, cancellationToken: stoppingToken);
+                return;
+            }
+
+            _logger.LogInformation(
+                "[PID {Pid}] Nhan don #{BookingId} | redelivered={Redelivered}",
+                Environment.ProcessId,
+                payload.BookingId,
+                eventArgs.Redelivered);
+
+            // Mô phỏng xử lý nền mất 2 giây (dễ quan sát bất đồng bộ và thử ngắt giữa chừng)
+            await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
+
+            using var scope = _scopeFactory.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
+
+            var booking = await db.Bookings.FindAsync([payload.BookingId], stoppingToken);
+            if (booking is not null)
+            {
+                var ev = await db.Events.FindAsync([booking.EventId], stoppingToken);
+                string messageText;
+
+                if (ev is not null && ev.AvailableTickets >= booking.Quantity)
+                {
+                    ev.AvailableTickets -= booking.Quantity;
+                    booking.Status = "Confirmed";
+                    messageText = $"Đặt vé thành công ({booking.Quantity} vé). Sự kiện còn lại {ev.AvailableTickets} vé.";
+                    _logger.LogInformation(
+                        "[PID {Pid}] Đơn #{BookingId}: XÁC NHẬN thành công ({Qty} vé). Vé còn lại: {Remaining}",
+                        Environment.ProcessId, booking.Id, booking.Quantity, ev.AvailableTickets);
+                }
+                else
+                {
+                    booking.Status = "Rejected";
+                    messageText = "Rất tiếc, không đủ số lượng vé còn lại.";
+                    _logger.LogWarning(
+                        "[PID {Pid}] Đơn #{BookingId}: TỪ CHỐI do không đủ vé.",
+                        Environment.ProcessId, booking.Id);
+                }
+
+                await db.SaveChangesAsync(stoppingToken);
+
+                // Đẩy thông báo thời gian thực qua SignalR (thông qua API nội bộ)
+                var apiBaseUrl = _configuration["TicketApi:BaseUrl"] ?? "http://localhost:5053";
+                try
+                {
+                    await _httpClient.PostAsJsonAsync(
+                        $"{apiBaseUrl}/api/internal/notify",
+                        new BookingStatusNotification(booking.Id, booking.EventId, booking.Status, messageText, DateTime.UtcNow),
+                        stoppingToken);
+                }
+                catch (Exception ex)
+                {
+                    _logger.LogWarning("Không gửi được thông báo SignalR: {Error}", ex.Message);
+                }
+            }
+
+            // Chỉ ACK sau khi đã xử lý và lưu DB xong
+            await channel.BasicAckAsync(eventArgs.DeliveryTag, multiple: false, cancellationToken: stoppingToken);
         };
 
         await channel.BasicConsumeAsync(
@@ -47,63 +135,13 @@ public class Worker(IServiceScopeFactory scopeFactory, ILogger<Worker> logger) :
             consumer: consumer,
             cancellationToken: stoppingToken);
 
-        logger.LogInformation("BookingWorker đã sẵn sàng lắng nghe hàng đợi RabbitMQ...");
-        await Task.Delay(Timeout.Infinite, stoppingToken);
-    }
+        _logger.LogInformation(
+            "BookingWorker [PID {Pid}] đã sẵn sàng lắng nghe hàng đợi booking_queue...",
+            Environment.ProcessId);
 
-    private async Task ProcessBookingAsync(int bookingId, CancellationToken ct)
-    {
-        using var scope = scopeFactory.CreateScope();
-        var db = scope.ServiceProvider.GetRequiredService<AppDbContext>();
-
-        await using var transaction = await db.Database.BeginTransactionAsync(ct);
-
-        var booking = await db.Bookings.FirstOrDefaultAsync(b => b.Id == bookingId, ct);
-        if (booking is null || booking.Status != "Pending")
-            return;
-
-        // Mô phỏng độ trễ kiểm tra vé 2 giây để dễ quan sát trạng thái chuyển từ Pending -> Confirmed/Rejected trên Client
-        await Task.Delay(TimeSpan.FromSeconds(2), ct);
-
-        string notifyMessage;
-        var ev = await db.Events.FirstOrDefaultAsync(e => e.Id == booking.EventId, ct);
-        if (ev is not null && ev.AvailableTickets >= booking.Quantity)
-        {
-            ev.AvailableTickets -= booking.Quantity;
-            booking.Status = "Confirmed";
-            notifyMessage = $"Đặt vé thành công ({booking.Quantity} vé). Sự kiện còn lại {ev.AvailableTickets} vé.";
-            logger.LogInformation("Đơn #{BookingId}: XÁC NHẬN thành công ({Quantity} vé). Vé còn lại: {Remaining}",
-                booking.Id, booking.Quantity, ev.AvailableTickets);
-        }
-        else
-        {
-            booking.Status = "Rejected";
-            notifyMessage = "Từ chối đặt vé do sự kiện không đủ số lượng vé còn lại.";
-            logger.LogWarning("Đơn #{BookingId}: TỪ CHỐI do không đủ vé.", booking.Id);
-        }
-
-        await db.SaveChangesAsync(ct);
-        await transaction.CommitAsync(ct);
-
-        // [BÀI 3] Gọi sang TicketAPI để đẩy thông báo thời gian thực (SignalR) về cho Client
-        try
-        {
-            using var httpClient = new HttpClient { BaseAddress = new Uri("http://localhost:5053") };
-            var notification = new
-            {
-                BookingId = booking.Id,
-                EventId = booking.EventId,
-                Status = booking.Status,
-                Message = notifyMessage,
-                UpdatedAt = DateTime.UtcNow
-            };
-            await httpClient.PostAsJsonAsync($"/api/internal/bookings/{booking.Id}/notify", notification, ct);
-        }
-        catch (Exception ex)
-        {
-            logger.LogWarning("Không gửi được thông báo SignalR sang TicketAPI: {Message}", ex.Message);
-        }
+        await Task.Delay(Timeout.InfiniteTimeSpan, stoppingToken);
     }
 
     private record BookingMessage(int BookingId);
+    private record BookingStatusNotification(int BookingId, int EventId, string Status, string Message, DateTime UpdatedAt);
 }

@@ -1,0 +1,7 @@
+# Use this workspace to collaborate
+workspace:
+  id: e097db16-4933-446d-872e-801cb44342a6
+
+localResources:
+  specs:
+    - ../TicketValidation.GrpcService/Protos/ticket_validation.proto

@@ -35,7 +35,7 @@ app.MapGet("/api/events/{id:int}", async (int id, AppDbContext db) =>
     return ev is not null ? Results.Ok(ev) : Results.NotFound(new { Message = "Không tìm thấy sự kiện." });
 });
 
-// 2. Gửi yêu cầu đặt vé -> Gọi gRPC nội bộ thẩm định -> Lưu Pending -> Bắn RabbitMQ
+// 2. Gửi yêu cầu đặt vé -> Gọi gRPC nội bộ thẩm định -> Lưu Pending -> Bắn RabbitMQ -> Trả HTTP 202 Accepted (Chương 6)
 app.MapPost("/api/bookings", async (
     BookingRequest request,
     AppDbContext db,
@@ -95,20 +95,31 @@ app.MapPost("/api/bookings", async (
 
     var messagePayload = JsonSerializer.Serialize(new { BookingId = booking.Id });
     var body = Encoding.UTF8.GetBytes(messagePayload);
+    var properties = new BasicProperties
+    {
+        ContentType = "application/json",
+        MessageId = booking.Id.ToString(),
+        Persistent = true
+    };
 
     await channel.BasicPublishAsync(
         exchange: string.Empty,
         routingKey: "booking_queue",
+        mandatory: false,
+        basicProperties: properties,
         body: body,
         cancellationToken: httpCancellationToken);
 
-    return Results.Created($"/api/bookings/{booking.Id}", new
+    // [BÀI 6] Trả về HTTP 202 Accepted đúng chuẩn xử lý bất đồng bộ
+    var statusUrl = $"/api/bookings/{booking.Id}";
+    return Results.Accepted(statusUrl, new
     {
         booking.Id,
         booking.EventId,
         booking.CustomerName,
         booking.Quantity,
         booking.Status,
+        StatusUrl = statusUrl,
         validationReply.TotalAmount,
         validationReply.ValidationNote
     });
