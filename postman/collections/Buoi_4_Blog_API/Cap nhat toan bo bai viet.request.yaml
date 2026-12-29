@@ -1,0 +1,17 @@
+$kind: http-request
+url: https://jsonplaceholder.typicode.com/posts/1
+method: PUT
+body:
+  type: json
+  content: "{\r
+
+    \    \"id\": 1,\r
+
+    \    \"title\": \"Hoc SQL va RESTful API\",\r
+
+    \    \"body\": \"Cap nhat toan bo noi dung bai viet\",\r
+
+    \    \"userId\": 1\r
+
+    }"
+order: 4000

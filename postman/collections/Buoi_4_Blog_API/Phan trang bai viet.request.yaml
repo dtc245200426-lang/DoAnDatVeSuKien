@@ -1,0 +1,13 @@
+$kind: http-request
+url: https://jsonplaceholder.typicode.com/posts?_page=&_limit=10
+method: GET
+queryParams:
+  - key: _page
+    value: ""
+    disabled: false
+    description: ""
+  - key: _limit
+    value: "10"
+    disabled: false
+    description: ""
+order: 7000

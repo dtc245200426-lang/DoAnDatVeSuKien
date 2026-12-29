@@ -1,0 +1,26 @@
+# BAI 8 - DOCKER IGNORE
+
+# Bo qua tat ca file mac dinh
+**
+
+# Chi dua cac project can thiet vao Docker
+!Booking.Contracts/
+!Booking.NotificationApi/
+!Booking.RealtimeClient/
+!BookingWorker/
+!TicketAPI/
+!TicketValidation.GrpcService/
+
+# Bo qua ket qua bien dich
+**/bin
+**/obj
+
+# Bo qua Git
+**/.git
+
+# Bo qua file chua thong tin moi truong
+**/.env*
+
+# Bo qua cau hinh chay cuc bo
+**/Properties
+**/appsettings*.json

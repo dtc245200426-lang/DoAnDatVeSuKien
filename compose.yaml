@@ -1,0 +1,242 @@
+# ============================================
+# BAI 8 - DOCKER COMPOSE
+# DE TAI 03 - HE THONG DAT VE SU KIEN PHAN TAN
+# ============================================
+
+name: datve-bai8
+
+# ============================================
+# CAU HINH CHUNG RABBITMQ VA LOGGING
+# ============================================
+
+x-common: &common
+  NO_PROXY: "api,validator,notification,localhost,127.0.0.1"
+  no_proxy: "api,validator,notification,localhost,127.0.0.1"
+
+  RabbitMq__HostName: rabbitmq
+  RabbitMq__UserName: ticket
+  RabbitMq__Password: ${MQ_PASS:?Create .env first}
+
+  Logging__Console__FormatterName: json
+  Logging__LogLevel__Microsoft: Warning
+
+# ============================================
+# CAU HINH SQL SERVER
+# ============================================
+
+x-sql: &sql
+  ConnectionStrings__DefaultConnection: "Server=db,1433;Database=TicketBookingLab8;User Id=sa;Password=${SQL_PASS:?Create .env first};TrustServerCertificate=True;Connect Timeout=5"
+
+# ============================================
+# CAU HINH KHOI DONG LAI VA DUNG AN TOAN
+# ============================================
+
+x-app: &app
+  restart: on-failure:5
+  stop_grace_period: 35s
+
+# ============================================
+# HEALTH CHECK CHUNG CHO HTTP API
+# ============================================
+
+x-health: &health
+  test:
+    - CMD-SHELL
+    - "bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080 && printf \"GET /health HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n\" >&3 && head -1 <&3 | grep -q 200'"
+  interval: 5s
+  timeout: 4s
+  retries: 15
+
+# ============================================
+# DANH SACH CAC DICH VU
+# ============================================
+
+services:
+
+  # ==========================================
+  # 1. SQL SERVER DATABASE
+  # ==========================================
+
+  db:
+    image: mcr.microsoft.com/mssql/server:2022-latest
+
+    environment:
+      ACCEPT_EULA: "Y"
+      MSSQL_PID: Developer
+      MSSQL_SA_PASSWORD: ${SQL_PASS}
+
+    volumes:
+      - sql8:/var/opt/mssql
+
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - "/opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -P \"$$MSSQL_SA_PASSWORD\" -C -Q 'SELECT 1' -b"
+
+      interval: 5s
+      timeout: 5s
+      retries: 30
+
+  # ==========================================
+  # 2. RABBITMQ MESSAGE BROKER
+  # ==========================================
+
+  rabbitmq:
+    image: rabbitmq:4-management
+
+    hostname: ticket-broker
+
+    environment:
+      RABBITMQ_DEFAULT_USER: ticket
+      RABBITMQ_DEFAULT_PASS: ${MQ_PASS}
+
+    ports:
+      - "127.0.0.1:15682:15672"
+
+    volumes:
+      - mq8:/var/lib/rabbitmq
+
+    healthcheck:
+      test:
+        - CMD
+        - rabbitmq-diagnostics
+        - -q
+        - ping
+
+      interval: 8s
+      timeout: 7s
+      retries: 18
+
+  # ==========================================
+  # 3. GRPC VALIDATION SERVICE
+  # ==========================================
+
+  validator:
+    <<: *app
+
+    build:
+      context: .
+      dockerfile: TicketValidation.GrpcService/Dockerfile
+
+    environment:
+      Grpc__ListenAll: "true"
+      Logging__Console__FormatterName: json
+
+  # ==========================================
+  # 4. NOTIFICATION API - SIGNALR
+  # ==========================================
+
+  notification:
+    <<: *app
+
+    build:
+      context: .
+      dockerfile: Booking.NotificationApi/Dockerfile
+
+    environment:
+      <<: *common
+      ASPNETCORE_HTTP_PORTS: "8080"
+
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+
+    healthcheck: *health
+
+    ports:
+      - "127.0.0.1:5380:8080"
+
+  # ==========================================
+  # 5. TICKET API
+  # ==========================================
+
+  api:
+    <<: *app
+
+    build:
+      context: .
+      dockerfile: TicketAPI/Dockerfile
+
+    environment:
+      <<: [*common, *sql]
+
+      ASPNETCORE_HTTP_PORTS: "8080"
+
+      Grpc__Url: http://validator:5101
+
+      Lab8__Initialize: "true"
+
+    depends_on:
+      db:
+        condition: service_healthy
+
+      validator:
+        condition: service_started
+
+      rabbitmq:
+        condition: service_healthy
+
+    healthcheck: *health
+
+    ports:
+      - "127.0.0.1:5080:8080"
+
+  # ==========================================
+  # 6. BOOKING WORKER
+  # ==========================================
+
+  worker:
+    <<: *app
+
+    build:
+      context: .
+      dockerfile: BookingWorker/Dockerfile
+
+    environment:
+      <<: [*common, *sql]
+
+      Worker__DelaySeconds: ${WORKER_DELAY:-2}
+
+    depends_on:
+      api:
+        condition: service_healthy
+
+      notification:
+        condition: service_healthy
+
+  # ==========================================
+  # 7. REALTIME CLIENT
+  # ==========================================
+
+  client:
+    profiles:
+      - demo
+
+    build:
+      context: .
+      dockerfile: Booking.RealtimeClient/Dockerfile
+
+    environment:
+      NO_PROXY: "api,notification"
+      no_proxy: "api,notification"
+
+      ApiUrl: http://api:8080
+
+      NotificationUrl: http://notification:8080
+
+      WaitSeconds: ${WAIT_SECONDS:-15}
+
+    depends_on:
+      notification:
+        condition: service_healthy
+
+      api:
+        condition: service_healthy
+
+# ============================================
+# VOLUME LUU TRU DU LIEU
+# ============================================
+
+volumes:
+  sql8:
+  mq8:

@@ -1,0 +1,15 @@
+$kind: http-request
+url: https://jsonplaceholder.typicode.com/posts
+method: POST
+body:
+  type: json
+  content: "{\r
+
+    \    \"title\": \"Hoc RESTful API\",\r
+
+    \    \"body\": \"Bai thuc hanh Buoi 4\",\r
+
+    \    \"userId\": 1\r
+
+    }"
+order: 3000

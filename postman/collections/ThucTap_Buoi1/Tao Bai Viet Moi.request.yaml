@@ -1,0 +1,15 @@
+$kind: http-request
+url: "{{base_url}}/posts"
+method: POST
+body:
+  type: json
+  content: "{\r
+
+    \  \"title\": \"Thuc tap Backend Buoi 1\",\r
+
+    \  \"body\": \"Test phuong thuc POST tren Postman\",\r
+
+    \  \"userId\": 1\r
+
+    }"
+order: 2000
