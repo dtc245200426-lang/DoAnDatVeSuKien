@@ -1,0 +1,11 @@
+$kind: http-request
+url: https://jsonplaceholder.typicode.com/posts/1
+method: PATCH
+body:
+  type: json
+  content: "UPDATE posts\r
+
+    SET title = 'Thuc hanh RESTful API Buoi 4'\r
+
+    WHERE id = 1;"
+order: 5000

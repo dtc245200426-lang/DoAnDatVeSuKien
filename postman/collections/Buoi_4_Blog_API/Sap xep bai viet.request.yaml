@@ -1,0 +1,7 @@
+$kind: http-request
+url: https://jsonplaceholder.typicode.com/posts?_sort=id&_order=desc
+method: GET
+queryParams:
+  _sort: id
+  _order: desc
+order: 9000

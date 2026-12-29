@@ -1,0 +1,4 @@
+name: Local_Test
+values:
+  - key: base_url
+    value: ''

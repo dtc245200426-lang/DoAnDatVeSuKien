@@ -25,23 +25,69 @@ public class Worker : BackgroundService
     protected override async Task ExecuteAsync(
         CancellationToken stoppingToken)
     {
-        // Kết nối RabbitMQ
+        // ========================================
+        // BÀI 8 - ĐỌC CẤU HÌNH MÔI TRƯỜNG
+        // ========================================
+
         var rabbitHost =
-            Environment.GetEnvironmentVariable("RabbitMq__HostName")
-            ?? _configuration["RabbitMq:HostName"]
+            _configuration["RabbitMq:HostName"]
             ?? "localhost";
+
+        var rabbitUser =
+            _configuration["RabbitMq:UserName"]
+            ?? "guest";
+
+        var rabbitPassword =
+            _configuration["RabbitMq:Password"]
+            ?? "guest";
+
+        // Thời gian xử lý đơn đặt vé
+        var delaySeconds = Math.Clamp(
+            _configuration.GetValue(
+                "Worker:DelaySeconds", 2),
+            0,
+            60);
+
+        _logger.LogInformation(
+            "[BAI 8] RabbitMQ Host: {Host}",
+            rabbitHost);
+
+        _logger.LogInformation(
+            "[BAI 8] Worker Delay: {Delay} giay",
+            delaySeconds);
+
+        // ========================================
+        // KẾT NỐI RABBITMQ
+        // ========================================
 
         var factory = new ConnectionFactory
         {
             HostName = rabbitHost,
+            UserName = rabbitUser,
+            Password = rabbitPassword,
+
+            // Tự động phục hồi kết nối
             AutomaticRecoveryEnabled = true,
-            NetworkRecoveryInterval = TimeSpan.FromSeconds(10)
+
+            NetworkRecoveryInterval =
+                TimeSpan.FromSeconds(10),
+
+            // Timeout kết nối
+            RequestedConnectionTimeout =
+                TimeSpan.FromSeconds(5)
         };
 
         await using var connection =
-            await factory.CreateConnectionAsync(stoppingToken);
+            await factory.CreateConnectionAsync(
+                stoppingToken);
 
-        // Channel nhận yêu cầu đặt vé - Bài 6
+        _logger.LogInformation(
+            "[BAI 8] Ket noi RabbitMQ thanh cong.");
+
+        // ========================================
+        // BÀI 6 - CHANNEL NHẬN YÊU CẦU ĐẶT VÉ
+        // ========================================
+
         await using var channel =
             await connection.CreateChannelAsync(
                 cancellationToken: stoppingToken);
@@ -54,11 +100,10 @@ public class Worker : BackgroundService
             arguments: null,
             cancellationToken: stoppingToken);
 
-        // ==========================================
-        // BÀI 7.2 - EVENT PUBLISHER
-        // ==========================================
+        // ========================================
+        // BÀI 7 - EVENT PUBLISHER
+        // ========================================
 
-        // Tạo channel riêng để phát sự kiện
         // Bật Publisher Confirms
         await using var publisher =
             await connection.CreateChannelAsync(
@@ -74,18 +119,26 @@ public class Worker : BackgroundService
             cancellationToken: stoppingToken);
 
         _logger.LogInformation(
-            "[BAI 7] Da khai bao Topic Exchange: {Exchange}",
+            "[BAI 7] Topic Exchange: {Exchange}",
             Topics.Exchange);
 
-        // Bài 6 - Competing Consumers
-        // Mỗi Worker chỉ giữ tối đa 1 message chưa ACK
+        // ========================================
+        // BÀI 6 - COMPETING CONSUMERS
+        // ========================================
+
         await channel.BasicQosAsync(
             prefetchSize: 0,
             prefetchCount: 1,
             global: false,
             cancellationToken: stoppingToken);
 
-        var consumer = new AsyncEventingBasicConsumer(channel);
+        // Khởi tạo Consumer
+        var consumer =
+            new AsyncEventingBasicConsumer(channel);
+
+        // ========================================
+        // BÀI 8 - XỬ LÝ LỖI VÀ THỬ LẠI
+        // ========================================
 
         consumer.ReceivedAsync += async (_, args) =>
         {
@@ -98,10 +151,13 @@ public class Worker : BackgroundService
             {
                 _logger.LogError(
                     ex,
-                    "Xu ly don hang loi. Thu lai sau 5 giay.");
+                    "[BAI 8] Xu ly loi. Thu lai sau 5 giay.");
 
-                await Task.Delay(5000, stoppingToken);
+                await Task.Delay(
+                    TimeSpan.FromSeconds(5),
+                    stoppingToken);
 
+                // Đưa message trở lại hàng đợi
                 await channel.BasicNackAsync(
                     args.DeliveryTag,
                     multiple: false,
@@ -110,11 +166,15 @@ public class Worker : BackgroundService
             }
         };
 
-        async Task ProcessAsync(BasicDeliverEventArgs eventArgs)
+        // ========================================
+        // HÀM XỬ LÝ ĐƠN ĐẶT VÉ
+        // ========================================
+
+        async Task ProcessAsync(
+            BasicDeliverEventArgs eventArgs)
         {
             BookingMessage? payload;
 
-            // Đọc dữ liệu JSON từ RabbitMQ
             try
             {
                 var json = Encoding.UTF8.GetString(
@@ -129,12 +189,11 @@ public class Worker : BackgroundService
                 payload = null;
             }
 
-            // Loại bỏ message hỏng
+            // Loại bỏ thông điệp không hợp lệ
             if (payload is null || payload.BookingId <= 0)
             {
                 _logger.LogWarning(
-                    "[PID {Pid}] JSON hong -> NACK",
-                    Environment.ProcessId);
+                    "[NACK] Thong diep JSON khong hop le.");
 
                 await channel.BasicNackAsync(
                     eventArgs.DeliveryTag,
@@ -145,17 +204,25 @@ public class Worker : BackgroundService
                 return;
             }
 
+            // ====================================
+            // BÀI 8 - STRUCTURED LOGGING
+            // ====================================
+
             _logger.LogInformation(
                 "[PID {Pid}] Nhan don #{BookingId} | " +
-                "redelivered={Redelivered}",
+                "Redelivered={Redelivered}",
                 Environment.ProcessId,
                 payload.BookingId,
                 eventArgs.Redelivered);
 
-            // Mô phỏng xử lý nền trong 2 giây
+            // Thời gian xử lý lấy từ cấu hình
             await Task.Delay(
-                TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(delaySeconds),
                 stoppingToken);
+
+            // ====================================
+            // KẾT NỐI CƠ SỞ DỮ LIỆU
+            // ====================================
 
             using var scope =
                 _scopeFactory.CreateScope();
@@ -163,7 +230,7 @@ public class Worker : BackgroundService
             var db = scope.ServiceProvider
                 .GetRequiredService<AppDbContext>();
 
-            // Giao dịch bảo vệ cập nhật số lượng vé
+            // Giao dịch bảo vệ số lượng vé
             await using var transaction =
                 await db.Database.BeginTransactionAsync(
                     System.Data.IsolationLevel.Serializable,
@@ -181,22 +248,25 @@ public class Worker : BackgroundService
 
                 string messageText;
 
-                // Bài 7 - Idempotency
-                // Không trừ vé lần nữa nếu đơn đã xử lý
+                // =================================
+                // BÀI 7 - IDEMPOTENCY
+                // =================================
+
+                // Không trừ vé lại khi xử lý trùng đơn
                 if (booking.Status != "Pending")
                 {
                     messageText =
                         $"Trạng thái đã lưu: {booking.Status}";
 
                     _logger.LogInformation(
-                        "Don #{Id} da xu ly. " +
+                        "[IDEMPOTENCY] Don #{Id} da xu ly. " +
                         "Khong tru ve lan nua.",
                         booking.Id);
                 }
                 else if (ev is not null &&
                          ev.AvailableTickets >= booking.Quantity)
                 {
-                    // Đặt vé thành công
+                    // Xác nhận đặt vé
                     ev.AvailableTickets -= booking.Quantity;
 
                     booking.Status = "Confirmed";
@@ -208,9 +278,10 @@ public class Worker : BackgroundService
                         $"{ev.AvailableTickets} vé.";
 
                     _logger.LogInformation(
-                        "[PID {Pid}] Don #{BookingId}: " +
-                        "CONFIRMED | So ve: {Qty} | " +
-                        "Con lai: {Remaining}",
+                        "[CONFIRMED] PID={Pid} | " +
+                        "BookingId={BookingId} | " +
+                        "Quantity={Quantity} | " +
+                        "Remaining={Remaining}",
                         Environment.ProcessId,
                         booking.Id,
                         booking.Quantity,
@@ -218,61 +289,98 @@ public class Worker : BackgroundService
                 }
                 else
                 {
-                    // Đặt vé thất bại
+                    // Từ chối đơn đặt vé
                     booking.Status = "Rejected";
 
                     messageText =
                         "Rất tiếc, không đủ số lượng vé còn lại.";
 
                     _logger.LogWarning(
-                        "[PID {Pid}] Don #{BookingId}: REJECTED",
-                        Environment.ProcessId,
+                        "[REJECTED] Don #{BookingId} " +
+                        "khong du ve.",
                         booking.Id);
                 }
 
-                // Lưu kết quả vào SQL Server
+                // =================================
+                // LƯU KẾT QUẢ SQL SERVER
+                // =================================
+
                 await db.SaveChangesAsync(stoppingToken);
 
-                await transaction.CommitAsync(stoppingToken);
+                await transaction.CommitAsync(
+                    stoppingToken);
 
-                // ==========================================
-                // BÀI 7.2 - TẠO SỰ KIỆN KẾT QUẢ ĐẶT VÉ
-                // ==========================================
+                _logger.LogInformation(
+                    "[DATABASE] Da luu don #{BookingId}",
+                    booking.Id);
+
+                // =================================
+                // BÀI 7 - TẠO EVENT CONTRACT
+                // =================================
 
                 var result = new BookingResult(
                     MessageId:
                         $"booking-{booking.Id}-{booking.Status}",
+
                     Version: 1,
+
                     BookingId: booking.Id,
+
                     EventId: booking.EventId,
+
                     Status: booking.Status,
+
                     Message: messageText,
+
                     UpdatedAt: DateTime.UtcNow);
 
                 // Chuyển sự kiện thành JSON
                 var body =
-                    JsonSerializer.SerializeToUtf8Bytes(result);
+                    JsonSerializer.SerializeToUtf8Bytes(
+                        result);
 
                 // Cấu hình thuộc tính message
                 var properties = new BasicProperties
                 {
                     Persistent = true,
+
                     MessageId = result.MessageId,
+
                     ContentType = "application/json"
                 };
 
-                // Phát sự kiện tới Topic Exchange
+                // =================================
+                // BÀI 8 - TIMEOUT KHI PUBLISH
+                // =================================
+
+                using var publishTimeout =
+                    CancellationTokenSource
+                        .CreateLinkedTokenSource(
+                            stoppingToken);
+
+                publishTimeout.CancelAfter(
+                    TimeSpan.FromSeconds(5));
+
+                // =================================
+                // BÀI 7 - PHÁT SỰ KIỆN
+                // =================================
+
                 await publisher.BasicPublishAsync(
                     exchange: Topics.Exchange,
+
                     routingKey: result.RoutingKey,
+
                     mandatory: true,
+
                     basicProperties: properties,
+
                     body: body,
-                    cancellationToken: stoppingToken);
+
+                    cancellationToken:
+                        publishTimeout.Token);
 
                 _logger.LogInformation(
-                    "[BAI 7 - PUBLISHER] " +
-                    "MessageId={MessageId} | " +
+                    "[PUBLISHER] MessageId={MessageId} | " +
                     "Exchange={Exchange} | " +
                     "RoutingKey={RoutingKey} | " +
                     "Status={Status}",
@@ -288,7 +396,10 @@ public class Worker : BackgroundService
                     payload.BookingId);
             }
 
-            // ACK sau khi xử lý thành công
+            // ====================================
+            // BÀI 6 - MANUAL ACK
+            // ====================================
+
             await channel.BasicAckAsync(
                 eventArgs.DeliveryTag,
                 multiple: false,
@@ -299,7 +410,10 @@ public class Worker : BackgroundService
                 payload.BookingId);
         }
 
-        // Đăng ký nhận yêu cầu từ booking_queue
+        // ========================================
+        // ĐĂNG KÝ CONSUMER
+        // ========================================
+
         await channel.BasicConsumeAsync(
             queue: "booking_queue",
             autoAck: false,
@@ -307,14 +421,28 @@ public class Worker : BackgroundService
             cancellationToken: stoppingToken);
 
         _logger.LogInformation(
-            "BookingWorker [PID {Pid}] " +
+            "[BAI 8] BookingWorker PID={Pid} " +
             "dang lang nghe booking_queue...",
             Environment.ProcessId);
 
-        await Task.Delay(
-            Timeout.InfiniteTimeSpan,
-            stoppingToken);
+        // ========================================
+        // BÀI 8 - GRACEFUL SHUTDOWN
+        // ========================================
+
+        try
+        {
+            await Task.Delay(
+                Timeout.InfiniteTimeSpan,
+                stoppingToken);
+        }
+        catch (OperationCanceledException)
+            when (stoppingToken.IsCancellationRequested)
+        {
+            _logger.LogInformation(
+                "[BAI 8] BookingWorker nhan tin hieu dung.");
+        }
     }
 
+    // Cấu trúc message nhận từ TicketAPI
     private record BookingMessage(int BookingId);
 }
